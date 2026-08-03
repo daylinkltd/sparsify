@@ -16,6 +16,10 @@ Endpoints:
                                   streaming uses SSE chunks like OpenAI's API;
                                   non-stream responses carry measured Sparsify
                                   telemetry under "sparsify".
+    POST /v1/images/generations -> {"model", "prompt", "size"?, "steps"?,
+                                   "seed"?} — OpenAI-compatible local image
+                                   generation (FLUX via mflux); returns
+                                   b64_json plus measured telemetry.
 """
 from __future__ import annotations
 
@@ -33,6 +37,7 @@ DEFAULT_PORT = 7777
 
 _AUDIO_LIMIT_BYTES = 32 * 1024**2   # ~17 min of 16 kHz mono 16-bit PCM
 _whisper_lock = threading.Lock()
+_image_lock = threading.Lock()      # one image generation at a time (Metal GPU)
 
 
 def _multipart_file(body: bytes, content_type: str) -> bytes:
@@ -461,6 +466,9 @@ def serve(port: int = DEFAULT_PORT, model: str | None = None,
             if self.path == "/v1/audio/transcriptions":
                 self._do_transcribe()
                 return
+            if self.path == "/v1/images/generations":
+                self._do_image_generation()
+                return
             if self.path != "/v1/chat/completions":
                 self._error(404, f"no route {self.path}")
                 return
@@ -479,6 +487,12 @@ def serve(port: int = DEFAULT_PORT, model: str | None = None,
             if not model_tag:
                 self._error(400, "'model' is required (no model loaded yet); "
                                  "see GET /v1/models for what's available")
+                return
+            from sparsify.runtime.model_registry import modality_of
+            modality = modality_of(model_tag)
+            if modality != "text":
+                self._error(400, f"'{model_tag}' is an {modality}-generation "
+                                 f"model — use POST /v1/images/generations")
                 return
             if not self._models_ready():
                 return
@@ -555,6 +569,100 @@ def serve(port: int = DEFAULT_PORT, model: str | None = None,
             self._json(202, {"status": "updating", **st,
                              "note": "the server restarts on the new version; "
                                      "reconnect in a few seconds"})
+
+        def _do_image_generation(self):
+            """POST /v1/images/generations — OpenAI-compatible, fully local
+            image generation. FLUX (engine 'mflux') is wired today; other
+            cataloged engines report exactly what's missing. Video-modality
+            models are cataloged but generation isn't wired yet — the error
+            says so plainly."""
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length) or b"{}")
+            except (ValueError, json.JSONDecodeError):
+                self._error(400, "request body is not valid JSON")
+                return
+
+            prompt = (body.get("prompt") or "").strip()
+            if not prompt:
+                self._error(400, "'prompt' is required")
+                return
+            model_tag = body.get("model")
+            if not model_tag:
+                self._error(400, "'model' is required (e.g. flux:schnell); "
+                                 "see sparsify models for the catalog")
+                return
+            if int(body.get("n") or 1) != 1:
+                self._error(400, "only n=1 is supported — one image per "
+                                 "request keeps memory bounded")
+                return
+            if not self._models_ready():
+                return
+
+            from sparsify.runtime.model_registry import (
+                engine_of, entry_for, modality_of, resolve_local)
+            entry = entry_for(model_tag)
+            modality = modality_of(model_tag)
+            if entry is None or modality == "text":
+                self._error(400, f"'{model_tag}' is not a known image model "
+                                 f"— see sparsify models for the catalog")
+                return
+            if modality == "video":
+                self._error(501, f"'{model_tag}' is a video model; video "
+                                 f"generation isn't wired yet — see "
+                                 f"docs/community_issues.md")
+                return
+
+            try:
+                width, height = (int(v) for v in
+                                 (body.get("size") or "1024x1024").split("x"))
+            except ValueError:
+                self._error(400, "'size' must look like '1024x1024'")
+                return
+            steps = body.get("steps")
+            steps = int(steps) if steps is not None else None
+            seed = int(body.get("seed") or 42)
+
+            from sparsify.backends.image_backend import (
+                ImageEngineNotWired, get_image_backend)
+            try:
+                backend = get_image_backend(engine_of(model_tag) or "")
+            except ImageEngineNotWired as exc:
+                self._error(501, str(exc))
+                return
+
+            local = resolve_local(model_tag)
+            local_path = local[1] if local else None
+            try:
+                # Serialize with the lock: image gen shares the Metal GPU
+                # with text generation and one resident engine is the point.
+                with _image_lock:
+                    backend.load_model(model_tag, local_path=local_path)
+                    result = backend.generate_image(
+                        prompt, width=width, height=height,
+                        steps=steps, seed=seed)
+            except RuntimeError as exc:
+                self._error(501, str(exc))
+                return
+            except Exception as exc:
+                self._error(500, f"image generation failed: {exc}")
+                return
+
+            import base64
+            self._json(200, {
+                "created": int(time.time()),
+                "data": [{"b64_json":
+                          base64.b64encode(result.image_bytes).decode()}],
+                "sparsify": {
+                    "model": model_tag,
+                    "steps": result.steps,
+                    "seed": result.seed,
+                    "duration_ms": round(result.total_duration_ms, 1),
+                    "peak_memory_gb": (
+                        round(result.peak_memory_bytes / 1e9, 2)
+                        if result.peak_memory_bytes else None),
+                },
+            })
 
         def _do_transcribe(self):
             """POST /v1/audio/transcriptions — OpenAI-compatible, fully

@@ -96,7 +96,73 @@ KNOWN_ALIASES: dict[str, dict] = {
     "deepseek:r1-distill-llama-70b": {"hf": "mlx-community/DeepSeek-R1-Distill-Llama-70B-4bit", "moe": False, "tested": False, "gb": 42.5},
     "llama:70b":          {"hf": "mlx-community/Meta-Llama-3.1-70B-Instruct-4bit", "moe": False, "tested": False, "gb": 42.5},
     "llama:3.3-70b":      {"hf": "mlx-community/Llama-3.3-70B-Instruct-4bit", "moe": False, "tested": False, "gb": 42.5},
+    # ── Image generation (diffusion) ─────────────────────────────────────────
+    # "modality" marks non-text models; entries without it are text LLMs.
+    # "engine" is the runtime that generates: only "mflux" is wired end-to-end
+    # today — other engines are cataloged (pull works) but generation reports
+    # what's missing instead of pretending. "gated" repos need a HuggingFace
+    # token + accepted license before pull succeeds. Sizes are full bf16 repo
+    # downloads; mflux quantizes to 4-bit at load (FLUX runs in ~9 GB RAM).
+    # Dense DiTs are NOT expert-paged (every weight fires every step) — memory
+    # savings come from stage paging + quantization, not the MoE pager.
+    "flux:schnell":     {"hf": "black-forest-labs/FLUX.1-schnell", "moe": False, "tested": False, "gb": 33.7, "modality": "image", "engine": "mflux", "gated": True},
+    "flux:dev":         {"hf": "black-forest-labs/FLUX.1-dev", "moe": False, "tested": False, "gb": 33.7, "modality": "image", "engine": "mflux", "gated": True},
+    "sd:3.5-medium":    {"hf": "stabilityai/stable-diffusion-3.5-medium", "moe": False, "tested": False, "gb": 16.5, "modality": "image", "engine": "diffusionkit", "gated": True},
+    "sd:3.5-large":     {"hf": "stabilityai/stable-diffusion-3.5-large", "moe": False, "tested": False, "gb": 28.0, "modality": "image", "engine": "diffusionkit", "gated": True},
+    "sdxl:base":        {"hf": "stabilityai/stable-diffusion-xl-base-1.0", "moe": False, "tested": False, "gb": 13.0, "modality": "image", "engine": "diffusers", "gated": False},
+    "qwen:image":       {"hf": "Qwen/Qwen-Image", "moe": False, "tested": False, "gb": 57.7, "modality": "image", "engine": "diffusers", "gated": False},
+    # ── Video generation ─────────────────────────────────────────────────────
+    # wan:2.2-a14b is a two-expert timestep-MoE (high-noise / low-noise expert
+    # switched mid-denoise): ONE expert resident at a time, ONE swap per
+    # generation — the best possible SSD-paging access pattern. Flagged
+    # timestep_moe (not "moe": the LLM expert pager doesn't apply) until the
+    # timestep pager lands.
+    "wan:2.2-a14b":     {"hf": "Wan-AI/Wan2.2-T2V-A14B", "moe": False, "timestep_moe": True, "tested": False, "gb": 66.0, "modality": "video", "engine": "diffusers", "gated": False},
+    "wan:2.2-5b":       {"hf": "Wan-AI/Wan2.2-TI2V-5B", "moe": False, "tested": False, "gb": 22.0, "modality": "video", "engine": "diffusers", "gated": False},
+    "wan:2.1-1.3b":     {"hf": "Wan-AI/Wan2.1-T2V-1.3B", "moe": False, "tested": False, "gb": 17.0, "modality": "video", "engine": "diffusers", "gated": False},
+    "hunyuan:video":    {"hf": "tencent/HunyuanVideo", "moe": False, "tested": False, "gb": 29.0, "modality": "video", "engine": "diffusers", "gated": False},
+    "ltx:video":        {"hf": "Lightricks/LTX-Video", "moe": False, "tested": False, "gb": 32.0, "modality": "video", "engine": "diffusers", "gated": False},
+    # ── Autoregressive image gen (LLM decoder emits image tokens) ───────────
+    # These run image generation through a normal LLM forward pass — MoE
+    # variants of this family would ride the existing expert pager unchanged.
+    "janus:pro-1b":     {"hf": "deepseek-ai/Janus-Pro-1B", "moe": False, "tested": False, "gb": 4.1, "modality": "image", "engine": "transformers", "gated": False},
+    "janus:pro-7b":     {"hf": "deepseek-ai/Janus-Pro-7B", "moe": False, "tested": False, "gb": 14.8, "modality": "image", "engine": "transformers", "gated": False},
 }
+
+# Marker files that identify a model directory. Text LLMs ship config.json;
+# diffusers-style diffusion pipelines ship model_index.json. Some video
+# repos (Wan originals, HunyuanVideo) ship neither at the root, so weight
+# files one or two levels deep also count.
+MODEL_MARKERS = ("config.json", "model_index.json")
+
+
+def _is_model_dir(d: Path) -> bool:
+    if any((d / m).exists() for m in MODEL_MARKERS):
+        return True
+    return next(d.glob("*.safetensors"), None) is not None \
+        or next(d.glob("*/*.safetensors"), None) is not None
+
+
+def entry_for(model_tag: str) -> Optional[dict]:
+    """Catalog entry for an alias or HF repo id, or None."""
+    e = KNOWN_ALIASES.get(model_tag.lower())
+    if e is not None:
+        return e
+    lowered = model_tag.lower()
+    for info in KNOWN_ALIASES.values():
+        if info["hf"].lower() == lowered:
+            return info
+    return None
+
+
+def modality_of(model_tag: str) -> str:
+    """'text' | 'image' | 'video' for a tag or HF id (unknown tags → 'text')."""
+    return (entry_for(model_tag) or {}).get("modality", "text")
+
+
+def engine_of(model_tag: str) -> Optional[str]:
+    """Generation engine for a non-text model ('mflux', 'diffusers', …)."""
+    return (entry_for(model_tag) or {}).get("engine")
 
 
 def resolve_hf_id(model_tag: str) -> str:
@@ -164,13 +230,13 @@ def resolve_local(model_tag: str) -> tuple[str, Path] | None:
     """
     hf_id = resolve_hf_id(model_tag)
     exact = MODELS_DIR / hf_id.replace("/", "--")
-    if (exact / "config.json").exists():
+    if _is_model_dir(exact):
         return hf_id, exact
 
     needle = model_tag.lower().replace("/", "--")
     candidates = [
         d for d in sorted(MODELS_DIR.iterdir())
-        if d.is_dir() and (d / "config.json").exists()
+        if d.is_dir() and _is_model_dir(d)
         and needle in d.name.lower()
     ] if MODELS_DIR.exists() else []
     if len(candidates) == 1:
@@ -221,7 +287,7 @@ def all_models() -> list[dict]:
     adopted = False
     if MODELS_DIR.exists():
         for d in sorted(MODELS_DIR.iterdir()):
-            if not d.is_dir() or not (d / "config.json").exists():
+            if not d.is_dir() or not _is_model_dir(d):
                 continue
             hf_id = d.name.replace("--", "/")
             if hf_id not in data:
@@ -240,7 +306,7 @@ def all_models() -> list[dict]:
     resave = False
     for entry in data.values():
         p = Path(entry["local_path"])
-        entry["available"] = (p / "config.json").exists()
+        entry["available"] = _is_model_dir(p)
         if entry["available"] and not entry.get("size_gb"):
             # adopted while a copy/download was in flight — heal the size
             size = sum(f.stat().st_size for f in p.rglob("*") if f.is_file())

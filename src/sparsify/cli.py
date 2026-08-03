@@ -205,9 +205,47 @@ from sparsify.runtime.model_registry import (  # noqa: E402
 )
 
 
+def _modality_label(entry: dict) -> str:
+    m = entry.get("modality", "text")
+    return {"image": "[bold blue]Image[/bold blue]",
+            "video": "[bold red]Video[/bold red]"}.get(m, "Text")
+
+
+def _arch_label(entry: dict) -> str:
+    if entry.get("moe"):
+        return "[bold magenta]MoE[/bold magenta]"
+    if entry.get("timestep_moe"):
+        return "[bold magenta]Timestep-MoE[/bold magenta]"
+    return "Dense"
+
+
+def _catalog_status(entry: dict) -> str:
+    """Honest per-entry status: what actually works on this build."""
+    if entry.get("modality", "text") != "text" and entry.get("engine") != "mflux":
+        return "[yellow]pull-only[/yellow]"   # cataloged; engine not wired yet
+    if entry.get("tested"):
+        return "[green]verified[/green]"
+    return "[dim]community[/dim]"
+
+
 def _local_model_complete(local_path: Path) -> bool:
     """True when a usable model is already fully on disk: config present and
     every weight file referenced by the safetensors index exists non-empty."""
+    # diffusers-style pipelines (image/video models) ship model_index.json
+    # with per-component subfolders instead of a top-level weight index —
+    # complete when every non-null component's folder exists and is non-empty
+    index_json = local_path / "model_index.json"
+    if index_json.exists():
+        try:
+            index = json.loads(index_json.read_text())
+        except (json.JSONDecodeError, OSError):
+            return False
+        parts = [k for k, v in index.items()
+                 if isinstance(v, list) and v and v[-1]]
+        return bool(parts) and all(
+            (local_path / p).is_dir() and any((local_path / p).iterdir())
+            for p in parts
+        )
     if not (local_path / "config.json").exists():
         return False
     index_file = local_path / "model.safetensors.index.json"
@@ -261,17 +299,16 @@ def _pick_model_interactively() -> str | None:
     table.add_column("#", justify="right", style="bold")
     table.add_column("Name", style="cyan", no_wrap=True)
     table.add_column("Size", justify="right", style="green")
+    table.add_column("Type")
     table.add_column("Arch")
     table.add_column("Status")
     for i, (alias, e) in enumerate(entries, 1):
-        arch = "[bold magenta]MoE[/bold magenta]" if e["moe"] else "Dense"
         if e["hf"] in downloaded:
             status = "[green]downloaded[/green]"
-        elif e["tested"]:
-            status = "[green]verified[/green]"
         else:
-            status = "[dim]community[/dim]"
-        table.add_row(str(i), alias, f"{e['gb']:.1f} GB", arch, status)
+            status = _catalog_status(e)
+        table.add_row(str(i), alias, f"{e['gb']:.1f} GB",
+                      _modality_label(e), _arch_label(e), status)
     console.print(table)
     console.print("[dim]Any Hugging Face MLX repo id also works: "
                   "sparsify pull mlx-community/…[/dim]")
@@ -370,8 +407,23 @@ def pull_cmd(model: str | None, force: bool) -> None:
     except Exception:
         pass  # network unavailable or private repo — proceed anyway
 
+    from sparsify.runtime.model_registry import entry_for
+    entry = entry_for(model) or {}
+    modality = entry.get("modality", "text")
+    if modality == "text":
+        fmt = "MLX 4-bit quantised (Apple Silicon)"
+    elif entry.get("engine") == "mflux":
+        fmt = "Diffusion pipeline (bf16 download, 4-bit quantised at load)"
+    else:
+        fmt = (f"{modality.capitalize()} model (pull-only: its engine isn't "
+               f"wired into Sparsify yet)")
     console.print(f"  Destination  : [dim]{local_path}[/dim]")
-    console.print(f"  Format       : MLX 4-bit quantised (Apple Silicon)\n")
+    console.print(f"  Format       : {fmt}\n")
+    if entry.get("gated"):
+        console.print("[yellow]This repo is license-gated on HuggingFace.[/yellow]")
+        console.print(f"  [dim]If the download 401s: accept the license at "
+                      f"https://huggingface.co/{hf_id} and run "
+                      f"`huggingface-cli login` first.[/dim]\n")
     console.print("[yellow]Downloading via hf_transfer (maximized bandwidth)…[/yellow]")
 
     from rich.progress import Progress, TextColumn, BarColumn, DownloadColumn, TransferSpeedColumn, TimeRemainingColumn
@@ -470,6 +522,7 @@ def models_cmd() -> None:
     table.add_column("Alias", style="bold green", no_wrap=True)
     table.add_column("HuggingFace Repo ID", style="dim")
     table.add_column("Size", justify="right", no_wrap=True)
+    table.add_column("Type", no_wrap=True)
     table.add_column("Arch", justify="right", no_wrap=True)
     table.add_column("Status", no_wrap=True)
 
@@ -478,13 +531,15 @@ def models_cmd() -> None:
         if entry["hf"] in seen:
             continue
         seen.add(entry["hf"])
-        arch = "[bold magenta]MoE[/bold magenta]" if entry["moe"] else "Dense"
-        status = "[green]verified[/green]" if entry.get("tested") else "[dim]community[/dim]"
-        table.add_row(alias, entry["hf"], f"{entry.get('gb', 0):.0f} GB", arch, status)
+        table.add_row(alias, entry["hf"], f"{entry.get('gb', 0):.0f} GB",
+                      _modality_label(entry), _arch_label(entry),
+                      _catalog_status(entry))
 
     console.print(table)
     console.print("\n[dim]To download any of these models, run:[/dim]")
-    console.print("  [bold white]sparsify pull <alias>[/bold white]\n")
+    console.print("  [bold white]sparsify pull <alias>[/bold white]")
+    console.print("[dim]Image models generate with:[/dim]  "
+                  "[bold white]sparsify imagine flux:schnell \"a prompt\"[/bold white]\n")
 
 
 @main.command("list")
@@ -596,7 +651,16 @@ def run_cmd(model: str, max_tokens: int, memory_limit: int | None,
     yes; small models without a tool template just chat).
     """
     from sparsify.runtime import backend
-    from sparsify.runtime.model_registry import resolve_local, alias_for
+    from sparsify.runtime.model_registry import (resolve_local, alias_for,
+                                                 modality_of)
+
+    modality = modality_of(model)
+    if modality != "text":
+        console.print(f"[red]'{model}' is an {modality}-generation model — "
+                      f"chat needs a text model.[/red]")
+        console.print(f"  [dim]Generate with:[/dim]  sparsify imagine {model} "
+                      f"\"a prompt\"")
+        raise SystemExit(1)
 
     try:
         be = backend.require()
@@ -669,6 +733,84 @@ def run_cmd(model: str, max_tokens: int, memory_limit: int | None,
     else:
         ui.run(lambda: SparsifyEngine(model_path, max_tokens=max_tokens,
                                       memory_limit_gb=memory_limit))
+
+
+@main.command("imagine")
+@click.argument("model")
+@click.argument("prompt")
+@click.option("--output", "-o", default="sparsify-image.png", show_default=True,
+              help="Where to write the PNG.")
+@click.option("--size", default="1024x1024", show_default=True,
+              help="Output resolution, WIDTHxHEIGHT.")
+@click.option("--steps", type=int, default=None,
+              help="Denoising steps (default: 4 for schnell, 25 for dev).")
+@click.option("--seed", type=int, default=42, show_default=True)
+def imagine_cmd(model: str, prompt: str, output: str, size: str,
+                steps: int | None, seed: int) -> None:
+    """Generate an image locally — fully offline, no cloud.
+
+    MODEL is an image alias from the catalog (flux:schnell works today).
+    Weights quantise to 4-bit at load, so FLUX.1-schnell generates in
+    roughly 9 GB of unified memory.
+    """
+    from sparsify.backends.image_backend import (ImageEngineNotWired,
+                                                 get_image_backend)
+    from sparsify.runtime.model_registry import (engine_of, entry_for,
+                                                 modality_of, resolve_local)
+
+    entry = entry_for(model)
+    modality = modality_of(model)
+    if entry is None or modality == "text":
+        console.print(f"[red]'{model}' is not a known image model.[/red]")
+        console.print("  [dim]See the catalog:[/dim]  sparsify models")
+        raise SystemExit(1)
+    if modality == "video":
+        console.print(f"[red]'{model}' is a video model — video generation "
+                      f"isn't wired yet.[/red]")
+        console.print("  [dim]Track progress: docs/community_issues.md[/dim]")
+        raise SystemExit(1)
+
+    try:
+        width, height = (int(v) for v in size.split("x"))
+    except ValueError:
+        console.print(f"[red]--size must look like 1024x1024, got '{size}'[/red]")
+        raise SystemExit(1)
+
+    try:
+        backend = get_image_backend(engine_of(model) or "")
+    except ImageEngineNotWired as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise SystemExit(1)
+
+    local = resolve_local(model)
+    local_path = local[1] if local else None
+    if local_path is None:
+        console.print(f"[yellow]'{model}' isn't pulled — weights will stream "
+                      f"to the HuggingFace cache instead of your models "
+                      f"directory.[/yellow]")
+        console.print(f"  [dim]Recommended:[/dim]  sparsify pull {model}")
+
+    try:
+        with console.status(f"[bold cyan]Loading {model} "
+                            f"(4-bit quantised)…[/bold cyan]"):
+            backend.load_model(model, local_path=local_path)
+        with console.status(f"[bold cyan]Generating "
+                            f"{width}x{height}…[/bold cyan]"):
+            result = backend.generate_image(prompt, width=width,
+                                            height=height, steps=steps,
+                                            seed=seed)
+    except RuntimeError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise SystemExit(1)
+
+    out_path = Path(output).expanduser()
+    out_path.write_bytes(result.image_bytes)
+    console.print(f"\n[bold green]✓ Saved {out_path}[/bold green]")
+    console.print(f"  Steps        : {result.steps}   Seed: {result.seed}")
+    console.print(f"  Took         : {result.total_duration_ms / 1000:.1f}s")
+    if result.peak_memory_bytes:
+        console.print(f"  Peak memory  : [bold white]"
+                      f"{result.peak_memory_bytes / 1e9:.2f} GB[/bold white]")
 
 
 @main.command("serve")

@@ -35,6 +35,33 @@ class GenerationResult:
 
 
 @dataclass
+class ImageGenerationResult:
+    """Result from an image (or video-frame) generation call.
+
+    Attributes:
+        image_bytes: Encoded image data (PNG unless format says otherwise).
+        format: Encoding of image_bytes (e.g. 'png').
+        width: Output width in pixels.
+        height: Output height in pixels.
+        steps: Denoising steps actually run.
+        seed: Seed used (for reproducibility).
+        total_duration_ms: Total wall-clock time in milliseconds.
+        peak_memory_bytes: Peak backend memory during generation, if known.
+        metadata: Backend-specific additional data.
+    """
+
+    image_bytes: bytes
+    format: str
+    width: int
+    height: int
+    steps: int
+    seed: int
+    total_duration_ms: float
+    peak_memory_bytes: int | None = None
+    metadata: dict[str, Any] | None = None
+
+
+@dataclass
 class ModelInfo:
     """Information about a loaded model.
 

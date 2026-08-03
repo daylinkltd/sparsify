@@ -41,6 +41,9 @@ browser = [
 voice = [
     "mlx-whisper>=0.4",  # fully local speech-to-text for the web UI mic
 ]
+image = [
+    "mflux>=0.6",  # FLUX image generation on MLX, 4-bit quantized at load
+]
 dev = [
     "pytest>=8.0",
     "pytest-cov>=5.0",
