@@ -173,6 +173,8 @@ This serves a drop-in endpoint for your local agentic workflows (e.g. Autogen, C
 - **Voice input, fully local** — mic button in the web UI; audio is transcribed on your machine by mlx-whisper via `/v1/audio/transcriptions` (OpenAI-compatible). Nothing leaves localhost. `pip install 'sparsify[voice]'`.
 - **Scheduled agents** — `sparsify task add "…" --at 10:00 --tz Asia/Kolkata`: run any instruction autonomously on a schedule.
 - **Ollama-style ops** — `pull` / `run` / `serve` / `ps`, login service, one-command install, self-update.
+- **Image generation (early)** — `sparsify imagine flux:schnell "a prompt"` and OpenAI-compatible `POST /v1/images/generations`, fully local via mflux (MLX): FLUX quantizes to 4-bit at load, ~9 GB unified memory instead of 33.7 GB. Honest status per model: FLUX is wired (unverified until measured); SD 3.5 / SDXL / Qwen-Image are cataloged **pull-only** until their engines land. `pip install 'sparsify[image]'`.
+- **Video models cataloged, not wired** — `wan:2.2-a14b` (a two-expert *timestep-MoE*: one 14 GB expert resident at a time, one SSD swap per generation — the paging story applied to video), Wan 5B, HunyuanVideo, LTX-Video. `pull` works today; generation is roadmap ([docs/community_issues.md](docs/community_issues.md), issues 26–37).
 
 ## Backends
 
