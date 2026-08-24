@@ -102,7 +102,7 @@ PAGE = r"""<!doctype html>
   .bot-container { align-items: flex-start; }
   
   .msg { max-width:86%; padding:10px 14px; border-radius:12px;
-    overflow-wrap:break-word; }
+    overflow-wrap:anywhere; word-break:break-word; }
   .user { background:var(--panel2); border:1px solid var(--line);
     white-space:pre-wrap; }
   .bot  { background:var(--panel); border:1px solid var(--line); }
